@@ -1,6 +1,5 @@
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 
 def spectral_projection_divergence_free(u, domain_size, constraint_modes):
@@ -66,31 +65,26 @@ def spectral_projection_divergence_free(u, domain_size, constraint_modes):
     
     # Ensure constraint modes do not exceed input dimensions
     constraint_modes = (min(constraint_modes[0], height), min(constraint_modes[1], width))
-    
+
     # 2D FFT over height and width
-    u_ft = torch.fft.fftn(u, dim=(2, 3))  
-    
-    # Extract lower modes for both dimensions where the constraint is applied
-    if (height != constraint_modes[0]) or (width != constraint_modes[1]):
-        u_ft = torch.fft.fftshift(u_ft, dim=(2, 3))
-        u_ft = u_ft[:, :, 
-                    (height - constraint_modes[0])//2 : (height - constraint_modes[0])//2 + constraint_modes[0],
-                    (width - constraint_modes[1])//2 : (width - constraint_modes[1])//2 + constraint_modes[1]]
-        u_ft = torch.fft.ifftshift(u_ft, dim=(2, 3))
-    
-    # Set up wavenumber grids along (height, width) regardless of aspect ratio
-    k_height = (
-        2
-        * np.pi
-        * torch.fft.fftfreq(constraint_modes[0], d=domain_height / constraint_modes[0], device=device, dtype=dtype)
-    )
-    k_width = (
-        2
-        * np.pi
-        * torch.fft.fftfreq(constraint_modes[1], d=domain_width / constraint_modes[1], device=device, dtype=dtype)
-    )
+    u_ft = torch.fft.fftn(u, dim=(2, 3))
+
+    # Exact integer FFT bin indices on the full grid so DC stays at index 0 for all shapes/parities.
+    freq_h = torch.arange(height, device=device)
+    freq_h = torch.where(freq_h <= (height - 1) // 2, freq_h, freq_h - height)
+    freq_w = torch.arange(width, device=device)
+    freq_w = torch.where(freq_w <= (width - 1) // 2, freq_w, freq_w - width)
+
+    # Set up wavenumber grids along (height, width) regardless of aspect ratio.
+    # For even-sized grids, the real collocation first derivative of the Nyquist mode is zero.
+    k_height = freq_h.to(dtype) * (2 * np.pi / domain_height)
+    k_width = freq_w.to(dtype) * (2 * np.pi / domain_width)
+    if height % 2 == 0:
+        k_height[height // 2] = 0
+    if width % 2 == 0:
+        k_width[width // 2] = 0
     K_height, K_width = torch.meshgrid(k_height, k_width, indexing="ij")
-    
+
     # Apply Helmholtz-Hodge projection on nonzero modes: û_proj = û - (k·û)/|k|² * k
     # Leaving k = 0 untouched preserves the spatial mean (constant flows already satisfy ∇·u = 0).
     k_dot_u = K_height * u_ft[:, 0, :, :] + K_width * u_ft[:, 1, :, :]
@@ -98,17 +92,24 @@ def spectral_projection_divergence_free(u, domain_size, constraint_modes):
     nonzero_k = k_squared > 0
     safe_k_squared = torch.where(nonzero_k, k_squared, torch.ones_like(k_squared))
     proj_coeff = torch.where(nonzero_k, k_dot_u / safe_k_squared, torch.zeros_like(k_dot_u))
-    
+
     k_grid = torch.stack([K_height, K_width], dim=0).unsqueeze(0)
     projected_u_ft = u_ft - proj_coeff.unsqueeze(1) * k_grid
-    
-    # Pad zeros back to full resolution if needed
-    if height != constraint_modes[0] or width != constraint_modes[1]:
-        projected_u_ft = torch.fft.fftshift(projected_u_ft, dim=(2, 3))
-        pad_h = height - constraint_modes[0]
-        pad_w = width - constraint_modes[1]
-        projected_u_ft = F.pad(projected_u_ft, [pad_w//2, pad_w - pad_w//2, pad_h//2, pad_h - pad_h//2])
-        projected_u_ft = torch.fft.ifftshift(projected_u_ft, dim=(2, 3))
-    
+
+    # Apply a conjugate-symmetric mode mask on the full FFT grid.
+    # An even partial mode budget acts as an upper bound (keeping m - 1 symmetric modes)
+    # so conjugate pairs are never split.
+    if (height != constraint_modes[0]) or (width != constraint_modes[1]):
+        if constraint_modes[0] == height:
+            mask_h = torch.ones(height, dtype=torch.bool, device=device)
+        else:
+            mask_h = freq_h.abs() <= (constraint_modes[0] - 1) // 2
+        if constraint_modes[1] == width:
+            mask_w = torch.ones(width, dtype=torch.bool, device=device)
+        else:
+            mask_w = freq_w.abs() <= (constraint_modes[1] - 1) // 2
+        mode_mask = (mask_h[:, None] & mask_w[None, :]).unsqueeze(0).unsqueeze(0)
+        projected_u_ft = torch.where(mode_mask, projected_u_ft, torch.zeros_like(projected_u_ft))
+
     # Transform back to physical space
     return torch.fft.ifftn(projected_u_ft, dim=(2, 3)).real

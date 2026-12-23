@@ -128,3 +128,59 @@ def test_spectral_projection_autograd_and_validation():
     with pytest.raises(ValueError, match="domain_size"):
         spectral_projection_divergence_free(u.detach(), (1.0, 2.0, 3.0), (16, 24))
 
+
+@pytest.mark.parametrize("resolution", [(8, 8), (8, 9), (9, 8), (9, 9), (10, 12)])
+@pytest.mark.parametrize("constraint_modes", [(5, 8), (8, 4), (4, 5), (3, 7), (1, 1)])
+def test_spectral_projection_partial_band_symmetry_and_mean(resolution, constraint_modes):
+    """Partial and mixed-parity mode budgets must preserve DC and stay idempotent and self-adjoint."""
+    height, width = resolution
+    domain = (2 * np.pi, 3 * np.pi)
+    modes = (min(constraint_modes[0], height), min(constraint_modes[1], width))
+
+    u_const = torch.empty(1, 2, height, width, dtype=torch.float64)
+    u_const[:, 0] = 1.5
+    u_const[:, 1] = -0.75
+    assert_close(spectral_projection_divergence_free(u_const, domain, modes), u_const, atol=1e-13, rtol=0)
+
+    torch.manual_seed(42)
+    u = torch.randn(2, 2, height, width, dtype=torch.float64)
+    v = torch.randn(2, 2, height, width, dtype=torch.float64)
+    pu = spectral_projection_divergence_free(u, domain, modes)
+    pv = spectral_projection_divergence_free(v, domain, modes)
+    ppu = spectral_projection_divergence_free(pu, domain, modes)
+
+    # Idempotence: P(P(u)) == P(u)
+    assert_close(ppu, pu, atol=1e-12, rtol=1e-12)
+    # Self-adjointness: <Pu, v> == <u, Pv>
+    assert_close((pu * v).sum(), (u * pv).sum(), atol=1e-12, rtol=1e-12)
+    # Mean preservation: mean(P(u)) == mean(u)
+    assert_close(pu.mean(dim=(2, 3)), u.mean(dim=(2, 3)), atol=1e-13, rtol=0)
+
+
+def test_spectral_projection_conjugate_pair_not_attenuated():
+    """An even partial budget must not split conjugate pairs and attenuate a retained cosine mode."""
+    domain = (2 * np.pi, 3 * np.pi)
+    u = torch.zeros(1, 2, 8, 8, dtype=torch.float64)
+    u[:, 0] = torch.cos(2 * torch.pi * 2 * torch.arange(8, dtype=torch.float64) / 8)
+    p1 = spectral_projection_divergence_free(u, domain, (8, 4))
+    p2 = spectral_projection_divergence_free(p1, domain, (8, 4))
+    assert_close(p2, p1, atol=1e-13, rtol=0)
+    assert_close(p1.norm(), torch.zeros((), dtype=torch.float64), atol=1e-13, rtol=0)
+
+    # Even-grid Nyquist mode has zero real collocation first derivative and must be preserved.
+    nyq = torch.zeros(1, 2, 8, 8, dtype=torch.float64)
+    nyq[:, 0] = torch.cos(torch.pi * torch.arange(8, dtype=torch.float64)[:, None])
+    assert_close(spectral_projection_divergence_free(nyq, domain, (8, 8)), nyq, atol=1e-13, rtol=0)
+
+
+def test_spectral_projection_partial_band_autograd():
+    """Autograd gradcheck must pass for mixed-parity partial-band projection."""
+    torch.manual_seed(0)
+    u = torch.randn(1, 2, 6, 7, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda x: spectral_projection_divergence_free(x, (2 * np.pi, 3 * np.pi), (4, 5)),
+        (u,),
+        eps=1e-6,
+        atol=1e-6,
+    )
+
